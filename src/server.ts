@@ -11,9 +11,27 @@ const JWT_SECRET = process.env.JWT_SECRET ?? 'dev-only-secret';
 
 type Player = { id: string; username: string; socket?: WebSocket };
 type Room = { id: string; hostId: string; maxPlayers: number; status: 'waiting' | 'playing'; players: Map<string, Player> };
+type CosmeticType = 'skin' | 'footstep' | 'emote' | 'animation';
+type Cosmetic = { id: string; type: CosmeticType; name: string; rarity: 'common' | 'rare' | 'epic'; color: string; symbol: string };
+type Equipped = { skin: string; footstep: string; emote: string; animation: string };
 
 const users = new Map<string, { id: string; username: string; password: string }>();
 const rooms = new Map<string, Room>();
+const equippedByUser = new Map<string, Equipped>();
+const cosmetics: Cosmetic[] = [
+  { id: 'skin-neon', type: 'skin', name: 'Néon Pulse', rarity: 'rare', color: '#7C3AED', symbol: '✦' },
+  { id: 'skin-solar', type: 'skin', name: 'Solaris', rarity: 'epic', color: '#F97316', symbol: '☀' },
+  { id: 'skin-mint', type: 'skin', name: 'Menta Pop', rarity: 'common', color: '#10B981', symbol: '●' },
+  { id: 'footstep-cyan', type: 'footstep', name: 'Rastro Ciano', rarity: 'rare', color: '#22D3EE', symbol: '≈' },
+  { id: 'footstep-star', type: 'footstep', name: 'Poeira Estelar', rarity: 'epic', color: '#FBBF24', symbol: '✧' },
+  { id: 'footstep-pink', type: 'footstep', name: 'Faísca Rosa', rarity: 'common', color: '#FB7185', symbol: '⋆' },
+  { id: 'emote-wave', type: 'emote', name: 'Aceno', rarity: 'common', color: '#60A5FA', symbol: '👋' },
+  { id: 'emote-dance', type: 'emote', name: 'Dança Pixel', rarity: 'rare', color: '#A78BFA', symbol: '♫' },
+  { id: 'emote-boom', type: 'emote', name: 'Comemoração', rarity: 'epic', color: '#F43F5E', symbol: '★' },
+  { id: 'animation-sprint', type: 'animation', name: 'Corrida Turbo', rarity: 'rare', color: '#38BDF8', symbol: '➜' },
+  { id: 'animation-bounce', type: 'animation', name: 'Salto Elástico', rarity: 'common', color: '#4ADE80', symbol: '↟' },
+  { id: 'animation-glitch', type: 'animation', name: 'Glitch Step', rarity: 'epic', color: '#E879F9', symbol: '⌁' }
+];
 const versions = [
   { version: '0.33', protocol: 1, enabled: true },
   { version: '0.50', protocol: 2, enabled: true },
@@ -38,6 +56,7 @@ function broadcast(room: Room, message: unknown) {
 
 app.get('/health', async () => ({ ok: true, service: 'party-game-backend', time: new Date().toISOString() }));
 app.get('/versions', async () => ({ versions }));
+app.get('/cosmetics', async () => ({ cosmetics }));
 
 app.post<{ Body: { username?: string; password?: string } }>('/auth/register', async (request, reply) => {
   const { username, password } = request.body ?? {};
@@ -47,6 +66,7 @@ app.post<{ Body: { username?: string; password?: string } }>('/auth/register', a
   if (users.has(username.toLowerCase())) return reply.code(409).send({ error: 'usuário já existe' });
   const user = { id: randomUUID(), username, password };
   users.set(username.toLowerCase(), user);
+  equippedByUser.set(user.id, defaultLoadout());
   const token = await app.jwt.sign({ sub: user.id, username: user.username });
   return reply.code(201).send({ user: publicUser(user), token });
 });
@@ -55,13 +75,30 @@ app.post<{ Body: { username?: string; password?: string } }>('/auth/login', asyn
   const { username, password } = request.body ?? {};
   const user = username ? users.get(username.toLowerCase()) : undefined;
   if (!user || user.password !== password) return reply.code(401).send({ error: 'credenciais inválidas' });
+  if (!equippedByUser.has(user.id)) equippedByUser.set(user.id, defaultLoadout());
   const token = await app.jwt.sign({ sub: user.id, username: user.username });
   return { user: publicUser(user), token };
 });
 
 app.addHook('preHandler', async (request) => {
-  if (request.url.startsWith('/auth/') || request.url === '/health' || request.url === '/versions') return;
+  if (request.url.startsWith('/auth/') || request.url === '/health' || request.url === '/versions' || request.url === '/cosmetics') return;
   await request.jwtVerify();
+});
+
+app.get('/profile', async (request) => {
+  const auth = request.user as { sub: string };
+  return { equipped: equippedByUser.get(auth.sub) ?? defaultLoadout() };
+});
+
+app.post<{ Body: { type?: CosmeticType; cosmeticId?: string } }>('/profile/equip', async (request, reply) => {
+  const auth = request.user as { sub: string };
+  const { type, cosmeticId } = request.body ?? {};
+  const item = cosmetics.find((cosmetic) => cosmetic.id === cosmeticId && cosmetic.type === type);
+  if (!item || !type || !cosmeticId) return reply.code(400).send({ error: 'cosmético inválido' });
+  const current = equippedByUser.get(auth.sub) ?? defaultLoadout();
+  const next = { ...current, [type]: item.id } as Equipped;
+  equippedByUser.set(auth.sub, next);
+  return { equipped: next, item };
 });
 
 app.post<{ Body: { maxPlayers?: number } }>('/rooms', async (request, reply) => {
@@ -115,6 +152,10 @@ app.get<{ Params: { id: string } }>('/rooms/:id/ws', { websocket: true }, (socke
 
 function roomInfo(room: Room) {
   return { id: room.id, hostId: room.hostId, maxPlayers: room.maxPlayers, status: room.status, players: [...room.players.values()].map(({ id, username }) => ({ id, username })) };
+}
+
+function defaultLoadout(): Equipped {
+  return { skin: 'skin-mint', footstep: 'footstep-pink', emote: 'emote-wave', animation: 'animation-bounce' };
 }
 
 app.listen({ port: PORT, host: '0.0.0.0' }).then(() => console.log(`Backend rodando em http://localhost:${PORT}`));
